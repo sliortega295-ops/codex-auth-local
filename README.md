@@ -1,31 +1,58 @@
 # codex-auth-local
 
-Local-only account switcher for Codex CLI `auth.json`.
+`codex-auth-local` 是一个只操作本地文件的 Codex CLI 多账号管理工具。
 
-`codex-auth-local` manages multiple local snapshots of `~/.codex/auth.json` and lets you switch between them. It also wraps the official `codex login` / `codex logout` commands so a newly logged-in account can be saved under a local name.
+它管理的是 Codex CLI 使用的 `~/.codex/auth.json`，可以把不同账号的登录态保存成命名快照，并在需要时快速切换。它也可以调用官方 `codex login` / `codex logout`，让你通过官方渠道登录后自动保存账号。
 
-It does not call OpenAI APIs, does not check usage or quota, and does not print tokens.
+本工具不联网、不查额度、不调用 OpenAI 私有接口、不打印 token。
 
-## What It Does
+## 适用系统
 
-- Save the current `~/.codex/auth.json` as a named account.
-- Switch the active `~/.codex/auth.json` to a saved account.
-- List saved accounts with email and refresh time.
-- Run official `codex login`, then save the result.
-- Run official `codex logout`, with a local backup first.
-- Import/export Codex-format `auth.json` files.
-- Convert `accessToken` / `sessionToken` session JSON into Codex `auth.json` format.
+推荐环境：
 
-## What It Does Not Do
+- Linux
+- WSL / WSL2
+- macOS
 
-- It does not isolate Codex history, sessions, logs, or config.
-- It does not verify whether imported tokens are valid.
-- It does not refresh tokens itself.
-- It does not query private usage/quota endpoints.
+已按 Linux 环境开发和测试。macOS 理论上可用，但剪贴板导入命令需要额外适配；普通文件导入、官方登录、保存、切换不受影响。
 
-## Install
+不推荐直接在原生 Windows PowerShell/CMD 中使用，因为工具默认使用 Unix 风格路径、文件权限和 `~/.codex` 目录。Windows 用户建议使用 WSL。
 
-Clone the repo and copy the script into your PATH:
+## 依赖
+
+必需：
+
+- Python 3.10+
+- Codex CLI
+
+可选：
+
+- `nano` 或 `vi`：用于 `import-session-edit`
+- `wl-paste`、`xclip` 或 `xsel`：用于 `import-session-clipboard`
+- GitHub CLI `gh`：只有发布到 GitHub 时需要，工具本身不依赖
+
+## 功能
+
+- 保存当前 `~/.codex/auth.json` 为命名账号
+- 在多个已保存账号之间切换
+- 显示账号邮箱和刷新时间，不显示 token
+- 调用官方 `codex login` 并保存登录结果
+- 调用官方 `codex logout` 并提前备份当前认证文件
+- 导入/导出 Codex 格式的 `auth.json`
+- 将包含 `accessToken` / `sessionToken` 的会话 JSON 转换为 Codex `auth.json` 格式
+- 自动备份切换前的当前 `auth.json`
+
+## 不做什么
+
+- 不隔离 Codex 会话记录、历史记录、日志或配置
+- 不验证导入的 token 是否有效
+- 不主动刷新 token
+- 不查询额度或用量
+- 不上传任何认证文件
+
+## 安装
+
+克隆仓库后，把脚本安装到 `~/.local/bin`：
 
 ```bash
 git clone https://github.com/sliortega295-ops/codex-auth-local.git
@@ -33,39 +60,43 @@ cd codex-auth-local
 install -m 755 codex-auth-local ~/.local/bin/codex-auth-local
 ```
 
-Make sure `~/.local/bin` is in your `PATH`.
+确认 `~/.local/bin` 在 `PATH` 中：
 
-## Quick Start
+```bash
+command -v codex-auth-local
+```
 
-Save your current account:
+## 快速开始
+
+保存当前账号：
 
 ```bash
 codex-auth-local save default
 ```
 
-Log in through the official Codex flow and save the new account:
+通过官方 Codex 登录新账号，并保存为 `work`：
 
 ```bash
 codex-auth-local login work
 ```
 
-List accounts:
+查看账号列表：
 
 ```bash
 codex-auth-local list
 ```
 
-Switch accounts:
+切换回默认账号：
 
 ```bash
 codex-auth-local switch default
 ```
 
-Restart Codex after switching if it was already running.
+如果 Codex 已经在运行，切换后需要重启 Codex 才能稳定生效。
 
-## Help
+## 中文帮助
 
-The built-in Chinese guide is grouped into three sections:
+内置帮助按三部分展示：
 
 ```bash
 codex-auth-local help
@@ -74,7 +105,7 @@ codex-auth-local help 登出
 codex-auth-local help 其他
 ```
 
-English aliases also work:
+也支持英文别名：
 
 ```bash
 codex-auth-local help login
@@ -82,86 +113,131 @@ codex-auth-local help logout
 codex-auth-local help other
 ```
 
-## Commands
+## 登录相关
 
-### Login
+官方登录并保存账号：
 
 ```bash
 codex-auth-local login <name>
 ```
 
-Runs official `codex login`, then saves the resulting `~/.codex/auth.json` as `<name>`.
+强制使用官方设备码登录：
 
 ```bash
 codex-auth-local login <name> --device-auth
 ```
 
-Forces the official device-code login flow.
+导入已经是 Codex `auth.json` 格式的文件：
 
 ```bash
-codex-auth-local import <name> <file>
+codex-auth-local import <name> /path/to/auth.json
 ```
 
-Imports a file that is already in Codex `auth.json` format.
+导入包含 `accessToken` / `sessionToken` 的会话 JSON 文件：
+
+```bash
+codex-auth-local import-session <name> /path/to/session.json
+```
+
+打开编辑器粘贴会话 JSON，适合超长 token：
 
 ```bash
 codex-auth-local import-session-edit <name>
 ```
 
-Opens an editor where you can paste a session JSON containing `accessToken` and `sessionToken`. This is safer for very long tokens than pasting directly into terminal stdin.
+从标准输入导入会话 JSON：
 
 ```bash
-codex-auth-local import-session <name> <file>
+codex-auth-local import-session <name> -
 ```
 
-Imports a session JSON file containing `accessToken` and `sessionToken`.
+注意：超长 token 直接粘贴到终端可能触发行长度限制，失败时建议使用 `import-session-edit`。
 
-### Logout
+## 登出相关
+
+官方登出：
 
 ```bash
 codex-auth-local logout
 ```
 
-Runs official `codex logout`. The current `auth.json` is backed up first.
+官方登出，并删除本地保存的某个账号快照：
 
 ```bash
 codex-auth-local logout --remove-account <name>
 ```
 
-Runs official logout and removes a saved local account snapshot.
+只删除本地账号快照，不调用官方登出：
 
 ```bash
 codex-auth-local remove <name>
 ```
 
-Deletes only the saved local account snapshot. It does not run official logout.
+手动备份当前 `auth.json`：
 
-### Other
+```bash
+codex-auth-local backup
+```
+
+## 其他命令
+
+列出保存的账号：
 
 ```bash
 codex-auth-local list
-codex-auth-local current
-codex-auth-local save <name>
-codex-auth-local switch <name>
-codex-auth-local backup
-codex-auth-local export <name> <file>
 ```
 
-Use `-f` with save/import/export commands to overwrite existing files.
+查看当前生效账号：
 
-## File Layout
+```bash
+codex-auth-local current
+```
+
+保存当前账号：
+
+```bash
+codex-auth-local save <name>
+```
+
+切换账号：
+
+```bash
+codex-auth-local switch <name>
+```
+
+导出保存的账号：
+
+```bash
+codex-auth-local export <name> /path/to/out.json
+```
+
+覆盖已存在账号或文件时，加 `-f`：
+
+```bash
+codex-auth-local save <name> -f
+codex-auth-local import-session-edit <name> -f
+codex-auth-local export <name> /path/to/out.json -f
+```
+
+## 文件位置
 
 ```text
-~/.codex/auth.json                 # active Codex auth file
-~/.codex/auth-accounts/<name>.json # saved account snapshots
-~/.codex/auth.json.bak-*           # automatic backups
+~/.codex/auth.json                 当前生效的 Codex 认证文件
+~/.codex/auth-accounts/<name>.json 已保存的账号快照
+~/.codex/auth.json.bak-*           自动或手动备份
 ```
 
-## Security Notes
+## 安全说明
 
-Treat every auth JSON and session JSON as password-level sensitive. Do not commit them, paste them into issue trackers, or share them in chat.
+`auth.json`、`accessToken`、`sessionToken` 都是密码级敏感信息。不要把它们提交到 GitHub、粘贴到 issue、发到聊天窗口或分享给别人。
 
-This repository intentionally includes a `.gitignore` that ignores common auth JSON filenames and local account snapshot directories.
+本仓库的 `.gitignore` 已忽略常见认证文件名和账号快照目录，但这不能替代你自己的检查。提交前建议运行：
+
+```bash
+git status --short
+```
+
+确认没有认证文件被加入版本控制。
 
 ## License
 
