@@ -1,0 +1,13 @@
+# Local Codex credentials and snapshots
+auth.json
+auth.json.*
+auth-accounts/
+*.session.json
+session.json
+
+# Local editor/runtime files
+*.swp
+*.tmp
+__pycache__/
+.DS_Store
+

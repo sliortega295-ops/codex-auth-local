@@ -1,0 +1,633 @@
+#!/usr/bin/env python3
+import argparse
+import base64
+import datetime as dt
+import hashlib
+import json
+import os
+import re
+import shutil
+import stat
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+
+CODEX_HOME = Path(os.environ.get("CODEX_HOME", Path.home() / ".codex")).expanduser()
+AUTH_FILE = CODEX_HOME / "auth.json"
+STORE_DIR = CODEX_HOME / "auth-accounts"
+
+
+def die(message: str, code: int = 1) -> None:
+    print(f"error: {message}", file=sys.stderr)
+    raise SystemExit(code)
+
+
+def now_stamp() -> str:
+    return dt.datetime.now().strftime("%Y%m%d-%H%M%S")
+
+
+def valid_name(name: str) -> str:
+    if not re.fullmatch(r"[A-Za-z0-9._-]+", name):
+        die("account name may only contain letters, numbers, dot, underscore, and dash")
+    if name in {".", ".."}:
+        die("invalid account name")
+    return name
+
+
+def account_path(name: str) -> Path:
+    return STORE_DIR / f"{valid_name(name)}.json"
+
+
+def load_json(path: Path) -> dict:
+    try:
+        with path.open("r", encoding="utf-8") as f:
+            data = json.load(f)
+    except FileNotFoundError:
+        die(f"missing file: {path}")
+    except json.JSONDecodeError as exc:
+        die(f"invalid JSON in {path}: {exc}")
+    if not isinstance(data, dict):
+        die(f"{path} must contain a JSON object")
+    return data
+
+
+def load_json_arg(value: str) -> dict:
+    if value == "-":
+        return load_json_text(sys.stdin.read(), "stdin")
+    return load_json(Path(value).expanduser())
+
+
+def load_json_text(raw: str, label: str) -> dict:
+    try:
+        data = json.loads(raw)
+    except json.JSONDecodeError as exc:
+        cleaned = "".join(ch for ch in raw if ord(ch) >= 32)
+        cleaned = "".join(ch for ch in cleaned if ord(ch) < 127 or ord(ch) > 159)
+        start = cleaned.find("{")
+        end = cleaned.rfind("}")
+        if start != -1 and end != -1 and end > start:
+            cleaned = cleaned[start:end + 1]
+        try:
+            data = json.loads(cleaned)
+        except json.JSONDecodeError as cleaned_exc:
+            die(f"invalid JSON from {label}: {cleaned_exc}")
+    if not isinstance(data, dict):
+        die(f"{label} must contain a JSON object")
+    return data
+
+
+def read_clipboard() -> str:
+    commands = [
+        ["wl-paste", "-n"],
+        ["xclip", "-selection", "clipboard", "-o"],
+        ["xsel", "--clipboard", "--output"],
+    ]
+    errors = []
+    for command in commands:
+        try:
+            result = subprocess.run(
+                command,
+                check=True,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+            if result.stdout:
+                return result.stdout
+        except (FileNotFoundError, subprocess.CalledProcessError) as exc:
+            errors.append(f"{command[0]}: {exc}")
+    die("could not read clipboard; install wl-clipboard/xclip/xsel or import from a file")
+
+
+def validate_codex_auth(path: Path) -> dict:
+    data = load_json(path)
+    return validate_codex_auth_from_data(data, str(path))
+
+
+def validate_codex_auth_from_data(data: dict, label: str) -> dict:
+    if isinstance(data.get("OPENAI_API_KEY"), str) and data["OPENAI_API_KEY"]:
+        return data
+    tokens = data.get("tokens")
+    if (
+        data.get("auth_mode") == "chatgpt"
+        and isinstance(tokens, dict)
+        and isinstance(tokens.get("access_token"), str)
+        and isinstance(tokens.get("refresh_token"), str)
+    ):
+        return data
+    die(
+        f"{label} is not a complete Codex auth.json; expected auth_mode=chatgpt "
+        "with tokens.access_token and tokens.refresh_token"
+    )
+
+
+def file_fingerprint(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as f:
+        for chunk in iter(lambda: f.read(1024 * 1024), b""):
+            h.update(chunk)
+    return h.hexdigest()[:12]
+
+
+def find_email(data: dict) -> str:
+    stack = [data]
+    seen = set()
+    email_re = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
+
+    def jwt_email(token: str) -> str | None:
+        parts = token.split(".")
+        if len(parts) < 2:
+            return None
+        try:
+            payload = parts[1]
+            payload += "=" * (-len(payload) % 4)
+            decoded = base64.urlsafe_b64decode(payload.encode("ascii"))
+            claims = json.loads(decoded.decode("utf-8"))
+        except Exception:
+            return None
+        candidates = [
+            claims.get("email"),
+            claims.get("https://api.openai.com/profile", {}).get("email")
+            if isinstance(claims.get("https://api.openai.com/profile"), dict)
+            else None,
+        ]
+        for candidate in candidates:
+            if isinstance(candidate, str) and email_re.match(candidate):
+                return candidate
+        return None
+
+    while stack:
+        item = stack.pop()
+        if id(item) in seen:
+            continue
+        seen.add(id(item))
+        if isinstance(item, dict):
+            for key, value in item.items():
+                key_lower = str(key).lower()
+                if isinstance(value, str):
+                    if "email" in key_lower and email_re.match(value):
+                        return value
+                    if key_lower in {"mail", "login", "username", "user"} and email_re.match(value):
+                        return value
+                    if key_lower in {"id_token", "access_token", "accesstoken"}:
+                        decoded_email = jwt_email(value)
+                        if decoded_email:
+                            return decoded_email
+                elif isinstance(value, (dict, list)):
+                    stack.append(value)
+        elif isinstance(item, list):
+            stack.extend(value for value in item if isinstance(value, (dict, list)))
+    return "-"
+
+
+def auth_summary(path: Path) -> tuple[str, str]:
+    data = load_json(path)
+    email = find_email(data)
+    last_refresh = data.get("last_refresh", "-")
+    return email, last_refresh
+
+
+def describe(path: Path) -> str:
+    email, last_refresh = auth_summary(path)
+    return f"email={email} last_refresh={last_refresh}"
+
+
+def ensure_store() -> None:
+    CODEX_HOME.mkdir(mode=0o700, exist_ok=True)
+    STORE_DIR.mkdir(mode=0o700, exist_ok=True)
+    try:
+        os.chmod(STORE_DIR, 0o700)
+    except OSError:
+        pass
+
+
+def copy_private(src: Path, dst: Path) -> None:
+    tmp = dst.with_name(f".{dst.name}.tmp-{now_stamp()}")
+    shutil.copy2(src, tmp)
+    os.chmod(tmp, stat.S_IRUSR | stat.S_IWUSR)
+    os.replace(tmp, dst)
+
+
+def write_private_json(data: dict, dst: Path) -> None:
+    tmp = dst.with_name(f".{dst.name}.tmp-{now_stamp()}")
+    with tmp.open("w", encoding="utf-8") as f:
+        json.dump(data, f, indent=2)
+        f.write("\n")
+    os.chmod(tmp, stat.S_IRUSR | stat.S_IWUSR)
+    os.replace(tmp, dst)
+
+
+def backup_current(reason: str = "manual") -> Path:
+    if not AUTH_FILE.exists():
+        die(f"no active auth file at {AUTH_FILE}")
+    backup = CODEX_HOME / f"auth.json.bak-{reason}-{now_stamp()}"
+    copy_private(AUTH_FILE, backup)
+    return backup
+
+
+def cmd_save(args: argparse.Namespace) -> None:
+    ensure_store()
+    dst = account_path(args.name)
+    if dst.exists() and not args.force:
+        die(f"account '{args.name}' already exists; use --force to overwrite")
+    validate_codex_auth(AUTH_FILE)
+    copy_private(AUTH_FILE, dst)
+    print(f"saved '{args.name}' from {AUTH_FILE}")
+    print(describe(dst))
+
+
+def cmd_list(_args: argparse.Namespace) -> None:
+    ensure_store()
+    accounts = sorted(STORE_DIR.glob("*.json"))
+    if not accounts:
+        print("no saved accounts")
+        return
+    active_fp = file_fingerprint(AUTH_FILE) if AUTH_FILE.exists() else None
+    for path in accounts:
+        marker = "*" if active_fp and file_fingerprint(path) == active_fp else " "
+        email, last_refresh = auth_summary(path)
+        print(f"{marker} {path.stem}: {email} {last_refresh}")
+
+
+def cmd_current(_args: argparse.Namespace) -> None:
+    if not AUTH_FILE.exists():
+        die(f"no active auth file at {AUTH_FILE}")
+    print(f"active: {AUTH_FILE}")
+    print(describe(AUTH_FILE))
+
+
+def cmd_switch(args: argparse.Namespace) -> None:
+    ensure_store()
+    src = account_path(args.name)
+    validate_codex_auth(src)
+    backup = backup_current("switch")
+    copy_private(src, AUTH_FILE)
+    print(f"switched to '{args.name}'")
+    print(f"backup: {backup}")
+    print("restart Codex if it was already running")
+
+
+def cmd_remove(args: argparse.Namespace) -> None:
+    path = account_path(args.name)
+    if not path.exists():
+        die(f"unknown account '{args.name}'")
+    path.unlink()
+    print(f"removed '{args.name}'")
+
+
+def cmd_import(args: argparse.Namespace) -> None:
+    ensure_store()
+    if args.file == "-":
+        data = validate_codex_auth_from_data(load_json_arg(args.file), "stdin")
+        dst = account_path(args.name)
+        if dst.exists() and not args.force:
+            die(f"account '{args.name}' already exists; use --force to overwrite")
+        write_private_json(data, dst)
+        print(f"imported '{args.name}' from stdin")
+        print(describe(dst))
+        return
+    src = Path(args.file).expanduser()
+    validate_codex_auth(src)
+    dst = account_path(args.name)
+    if dst.exists() and not args.force:
+        die(f"account '{args.name}' already exists; use --force to overwrite")
+    copy_private(src, dst)
+    print(f"imported '{args.name}' from {src}")
+    print(describe(dst))
+
+
+def import_session_data(name: str, data: dict, source: str, force: bool) -> None:
+    ensure_store()
+    access_token = data.get("accessToken")
+    session_token = data.get("sessionToken")
+    if not isinstance(access_token, str) or not access_token:
+        die(f"{source} is missing accessToken")
+    if not isinstance(session_token, str) or not session_token:
+        die(f"{source} is missing sessionToken")
+    account = data.get("account") if isinstance(data.get("account"), dict) else {}
+    account_id = account.get("id")
+    if not isinstance(account_id, str) or not account_id:
+        account_id = None
+    converted = {
+        "auth_mode": "chatgpt",
+        "OPENAI_API_KEY": None,
+        "tokens": {
+            "id_token": access_token,
+            "access_token": access_token,
+            "refresh_token": session_token,
+        },
+        "last_refresh": dt.datetime.now(dt.timezone.utc).isoformat(),
+    }
+    if account_id:
+        converted["tokens"]["account_id"] = account_id
+    dst = account_path(name)
+    if dst.exists() and not force:
+        die(f"account '{name}' already exists; use --force to overwrite")
+    validate_codex_auth_from_data(converted, f"converted {source}")
+    write_private_json(converted, dst)
+    print(f"imported session '{name}' from {source}")
+    print(describe(dst))
+
+
+def cmd_import_session(args: argparse.Namespace) -> None:
+    import_session_data(args.name, load_json_arg(args.file), args.file, args.force)
+
+
+def cmd_import_session_clipboard(args: argparse.Namespace) -> None:
+    import_session_data(args.name, load_json_text(read_clipboard(), "clipboard"), "clipboard", args.force)
+
+
+def choose_editor() -> str:
+    for candidate in [
+        os.environ.get("VISUAL"),
+        os.environ.get("EDITOR"),
+        "nano",
+        "vi",
+    ]:
+        if candidate:
+            return candidate
+    die("no editor found; set EDITOR or VISUAL")
+
+
+def cmd_import_session_edit(args: argparse.Namespace) -> None:
+    ensure_store()
+    with tempfile.NamedTemporaryFile(
+        mode="w+",
+        encoding="utf-8",
+        prefix="codex-session-",
+        suffix=".json",
+        delete=False,
+    ) as f:
+        temp_path = Path(f.name)
+        f.write("{\n\n}\n")
+    os.chmod(temp_path, stat.S_IRUSR | stat.S_IWUSR)
+    editor = choose_editor()
+    print(f"paste the session JSON into {temp_path}, save, and exit {editor}")
+    try:
+        subprocess.run([editor, str(temp_path)], check=True)
+        data = load_json_text(temp_path.read_text(encoding="utf-8"), str(temp_path))
+        import_session_data(args.name, data, str(temp_path), args.force)
+    finally:
+        try:
+            temp_path.unlink()
+        except FileNotFoundError:
+            pass
+
+
+def cmd_export(args: argparse.Namespace) -> None:
+    src = account_path(args.name)
+    validate_codex_auth(src)
+    dst = Path(args.file).expanduser()
+    if dst.exists() and not args.force:
+        die(f"{dst} already exists; use --force to overwrite")
+    copy_private(src, dst)
+    print(f"exported '{args.name}' to {dst}")
+
+
+def cmd_backup(_args: argparse.Namespace) -> None:
+    backup = backup_current("manual")
+    print(f"backup: {backup}")
+    print(describe(backup))
+
+
+def cmd_login(args: argparse.Namespace) -> None:
+    ensure_store()
+    codex = shutil.which("codex")
+    if not codex:
+        die("codex CLI not found in PATH")
+    before = backup_current("before-login") if AUTH_FILE.exists() else None
+    command = [codex, "login"]
+    if args.device_auth:
+        command.append("--device-auth")
+    print("starting official Codex login...")
+    result = subprocess.run(command)
+    if result.returncode != 0:
+        die(f"codex login failed with exit code {result.returncode}")
+    validate_codex_auth(AUTH_FILE)
+    dst = account_path(args.name)
+    if dst.exists() and not args.force:
+        die(f"account '{args.name}' already exists; use --force to overwrite")
+    copy_private(AUTH_FILE, dst)
+    print(f"saved official login as '{args.name}'")
+    if before:
+        print(f"previous auth backup: {before}")
+    print(describe(dst))
+
+
+def cmd_logout(args: argparse.Namespace) -> None:
+    codex = shutil.which("codex")
+    if not codex:
+        die("codex CLI not found in PATH")
+    before = backup_current("before-logout") if AUTH_FILE.exists() else None
+    print("starting official Codex logout...")
+    result = subprocess.run([codex, "logout"])
+    if result.returncode != 0:
+        die(f"codex logout failed with exit code {result.returncode}")
+    if before:
+        print(f"previous auth backup: {before}")
+    if args.remove_account:
+        path = account_path(args.remove_account)
+        if path.exists():
+            path.unlink()
+            print(f"removed saved account '{args.remove_account}'")
+        else:
+            print(f"saved account '{args.remove_account}' does not exist")
+    print("logged out from official Codex auth")
+
+
+def normalize_help_topic(topic: str | None) -> str:
+    if not topic:
+        return "menu"
+    aliases = {
+        "login": "登录",
+        "signin": "登录",
+        "登录": "登录",
+        "登陆": "登录",
+        "logout": "登出",
+        "signout": "登出",
+        "登出": "登出",
+        "退出": "登出",
+        "其他": "其他",
+        "other": "其他",
+        "misc": "其他",
+    }
+    normalized = aliases.get(topic.lower() if topic.isascii() else topic)
+    if not normalized:
+        die("unknown help topic; use: 登录, 登出, 其他")
+    return normalized
+
+
+def cmd_help(args: argparse.Namespace) -> None:
+    topic = normalize_help_topic(args.topic)
+    sections = {
+        "menu": """codex-auth-local 帮助
+
+选择一个部分查看:
+  codex-auth-local help 登录
+  codex-auth-local help 登出
+  codex-auth-local help 其他
+
+也可以用英文:
+  codex-auth-local help login
+  codex-auth-local help logout
+  codex-auth-local help other
+""",
+        "登录": """登录相关
+
+  codex-auth-local login <name>
+    走官方 codex login 登录流程。
+    登录成功后，把新的 ~/.codex/auth.json 保存为 <name>。
+
+  codex-auth-local login <name> --device-auth
+    强制使用官方设备码登录流程。
+
+  codex-auth-local login <name> -f
+    如果 <name> 已存在，覆盖保存。
+
+  codex-auth-local import <name> <file>
+    导入已经是 Codex auth.json 格式的文件。
+
+  codex-auth-local import-session-edit <name>
+    打开编辑器粘贴 accessToken/sessionToken JSON，并转换为 Codex auth.json。
+
+  codex-auth-local import-session <name> <file>
+    从文件导入 accessToken/sessionToken JSON。
+
+  codex-auth-local import-session <name> -
+    从 stdin 导入。超长 token 可能受终端限制，失败时用 import-session-edit。
+
+  codex-auth-local import-session-clipboard <name>
+    从系统剪贴板导入。需要 wl-paste、xclip 或 xsel。
+""",
+        "登出": """登出相关
+
+  codex-auth-local logout
+    走官方 codex logout 登出流程。
+    执行前会自动备份当前 ~/.codex/auth.json。
+
+  codex-auth-local logout --remove-account <name>
+    官方登出后，同时删除本地保存的 <name> 账号快照。
+
+  codex-auth-local remove <name>
+    只删除本地保存的 <name> 账号快照。
+    不会调用官方 logout，也不会删除当前正在使用的 auth.json。
+
+  codex-auth-local backup
+    手动备份当前 ~/.codex/auth.json。
+""",
+        "其他": """其他命令
+
+  codex-auth-local list
+    列出已保存账号。前面带 * 的账号和当前 auth.json 内容一致。
+
+  codex-auth-local current
+    查看当前生效账号，只显示邮箱和刷新时间，不显示 token。
+
+  codex-auth-local save <name>
+    把当前 ~/.codex/auth.json 保存成名为 <name> 的账号。
+
+  codex-auth-local switch <name>
+    切换到已保存的 <name> 账号。切换前会自动备份当前 auth.json。
+    如果 Codex 已经在运行，切换后需要重启 Codex。
+
+  codex-auth-local export <name> <file>
+    把保存的 <name> 账号导出到 <file>。
+
+  codex-auth-local help
+    显示帮助入口。
+
+文件位置:
+  当前生效认证: ~/.codex/auth.json
+  已保存账号:   ~/.codex/auth-accounts/*.json
+
+安全:
+  本工具不联网、不查额度、不打印 token。
+"""
+    }
+    print(sections[topic])
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="codex-auth-local",
+        description="Local-only Codex auth.json account switcher.",
+    )
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    p = sub.add_parser("save", help="save current ~/.codex/auth.json as a named account")
+    p.add_argument("name")
+    p.add_argument("-f", "--force", action="store_true")
+    p.set_defaults(func=cmd_save)
+
+    p = sub.add_parser("list", help="list saved accounts; * marks the active one")
+    p.set_defaults(func=cmd_list)
+
+    p = sub.add_parser("current", help="show active auth.json metadata")
+    p.set_defaults(func=cmd_current)
+
+    p = sub.add_parser("switch", help="replace active auth.json with a saved account")
+    p.add_argument("name")
+    p.set_defaults(func=cmd_switch)
+
+    p = sub.add_parser("remove", help="delete a saved account")
+    p.add_argument("name")
+    p.set_defaults(func=cmd_remove)
+
+    p = sub.add_parser("import", help="import an auth json file as a named account")
+    p.add_argument("name")
+    p.add_argument("file")
+    p.add_argument("-f", "--force", action="store_true")
+    p.set_defaults(func=cmd_import)
+
+    p = sub.add_parser("import-session", help="convert accessToken/sessionToken JSON into a saved account")
+    p.add_argument("name")
+    p.add_argument("file")
+    p.add_argument("-f", "--force", action="store_true")
+    p.set_defaults(func=cmd_import_session)
+
+    p = sub.add_parser("import-session-clipboard", help="convert accessToken/sessionToken JSON from clipboard")
+    p.add_argument("name")
+    p.add_argument("-f", "--force", action="store_true")
+    p.set_defaults(func=cmd_import_session_clipboard)
+
+    p = sub.add_parser("import-session-edit", help="open an editor and import pasted accessToken/sessionToken JSON")
+    p.add_argument("name")
+    p.add_argument("-f", "--force", action="store_true")
+    p.set_defaults(func=cmd_import_session_edit)
+
+    p = sub.add_parser("export", help="export a saved account to a file")
+    p.add_argument("name")
+    p.add_argument("file")
+    p.add_argument("-f", "--force", action="store_true")
+    p.set_defaults(func=cmd_export)
+
+    p = sub.add_parser("backup", help="copy active auth.json to a timestamped backup")
+    p.set_defaults(func=cmd_backup)
+
+    p = sub.add_parser("login", help="run official codex login, then save as a named account")
+    p.add_argument("name")
+    p.add_argument("-f", "--force", action="store_true")
+    p.add_argument("--device-auth", action="store_true")
+    p.set_defaults(func=cmd_login)
+
+    p = sub.add_parser("logout", help="run official codex logout")
+    p.add_argument("--remove-account", metavar="NAME")
+    p.set_defaults(func=cmd_logout)
+
+    p = sub.add_parser("help", help="show Chinese command guide")
+    p.add_argument("topic", nargs="?")
+    p.set_defaults(func=cmd_help)
+
+    return parser
+
+
+def main() -> None:
+    parser = build_parser()
+    args = parser.parse_args()
+    args.func(args)
+
+
+if __name__ == "__main__":
+    main()
